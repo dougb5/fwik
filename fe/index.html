@@ -603,7 +603,6 @@
 
     <div id="credit">
         Sentences from <a href="https://www.gutenberg.org/" target="_blank" rel="noopener">Project Gutenberg</a> books.
-        Autocomplete by the <a href="https://www.datamuse.com/api/" target="_blank" rel="noopener">Datamuse API</a>.
     </div>
 
     <div id="info-modal" class="modal">
@@ -788,7 +787,9 @@
                 item.append(exampleNode(first.example, entry.phrase));
                 item.append(sourceNode(first));
             }
-            if (entry.n_books > 1) {
+            // The data may list fewer books than the sequence appears in (by
+            // default only the most popular one); the header gives the real total.
+            if (entry.books.length > 1) {
                 const more = el('details', 'seq-more');
                 more.append(el('summary', '', plural(entry.n_books - 1, 'more book')));
                 let filled = false;
@@ -880,10 +881,23 @@
             for (const c of cells) { c.input.value = ''; c.prev = ''; c.absorbed = false; closeSuggestions(c); }
         }
 
-        // ---- Autocomplete (Datamuse /sug) ----
-        const sugCache = new Map();
-        let sugTimer = null;
-        let sugSeq = 0;
+        // ---- Autocomplete ----
+        // Only words that really occur in that position of some sequence in
+        // today's data are offered, most frequent first.  When none of them
+        // starts with what was typed, the closest spellings among them are
+        // offered instead ("becu" finds "because").  It all comes from the
+        // injected data, so nothing is fetched.
+        const POSITION_WORDS = [0, 1, 2, 3].map(i => {
+            const weight = new Map();
+            for (const p of GAME_DATA.phrases) {
+                const w = p.phrase.split(' ')[i];
+                weight.set(w, (weight.get(w) || 0) + p.count);
+            }
+            return [...weight.entries()]
+                .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+                .map(e => e[0]);
+        });
+        const MAX_SUGGESTIONS = 6;
 
         function closeSuggestions(c) {
             c.items = [];
@@ -920,42 +934,72 @@
             if (i < 3) focusCell(i + 1); else focusCell(3);
         }
 
-        function fetchSuggestions(prefix) {
-            if (sugCache.has(prefix)) return Promise.resolve(sugCache.get(prefix));
-            return fetch('https://api.datamuse.com/sug?max=12&s=' + encodeURIComponent(prefix))
-                .then(r => r.ok ? r.json() : [])
-                .then(rows => {
-                    const words = [];
-                    for (const row of rows) {
-                        const w = String(row.word || '').toLowerCase();
-                        if (w.startsWith(prefix) && /^[a-z]+(?:'[a-z]+)*$/.test(w) && !words.includes(w)) words.push(w);
+        function sharedPrefix(a, b) {
+            let n = 0;
+            while (n < a.length && n < b.length && a[n] === b[n]) n++;
+            return n;
+        }
+
+        // Edit distance counting a swap of neighbouring letters as one change.
+        function editDistance(a, b) {
+            let prev2 = null;
+            let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+            for (let i = 1; i <= a.length; i++) {
+                const cur = [i];
+                for (let j = 1; j <= b.length; j++) {
+                    const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+                    let d = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+                    if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+                        d = Math.min(d, prev2[j - 2] + 1);
                     }
-                    sugCache.set(prefix, words);
-                    return words;
-                })
-                .catch(() => []); // autocomplete is optional
+                    cur.push(d);
+                }
+                prev2 = prev;
+                prev = cur;
+            }
+            return prev[b.length];
+        }
+
+        // Realizable words whose beginning is nearly what was typed, closest first.
+        function nearSpellings(pos, typed) {
+            const n = typed.length;
+            const allowed = n < 4 ? 0 : n < 7 ? 1 : 2;
+            if (!allowed) return [];
+            const near = [];
+            POSITION_WORDS[pos].forEach((w, rank) => {
+                let best = Infinity;
+                for (let len = n - 1; len <= n + 1; len++) {
+                    if (len >= 2 && len <= w.length) best = Math.min(best, editDistance(typed, w.slice(0, len)));
+                }
+                if (best <= allowed) near.push({ word: w, dist: best, rank });
+            });
+            return near.sort((a, b) => a.dist - b.dist || a.rank - b.rank).map(x => x.word);
         }
 
         function requestSuggestions(c) {
-            clearTimeout(sugTimer);
             const typed = c.input.value;
             if (!typed) { closeSuggestions(c); return; }
+            const pos = cells.indexOf(c);
             const key = c.letter + typed;
             // If the text starts with the box's own letter, the player has probably
             // typed the whole word, so complete that reading first.
-            const prefixes = typed[0] === c.letter ? [typed, key] : [key];
-            const seq = ++sugSeq;
-            const run = () => Promise.all(prefixes.map(fetchSuggestions)).then(lists => {
-                if (seq !== sugSeq) return;
-                const items = [];
-                lists.forEach((words, k) => {
-                    for (const w of words) {
-                        if (w !== key && !items.some(it => it.word === w)) items.push({ word: w, bold: prefixes[k].length });
-                    }
-                });
-                showSuggestions(c, key, items.slice(0, 6));
-            });
-            if (prefixes.every(p => sugCache.has(p))) run(); else sugTimer = setTimeout(run, 110);
+            const readings = typed[0] === c.letter ? [typed, key] : [key];
+            const items = [];
+            const add = (word, bold) => {
+                if (items.length < MAX_SUGGESTIONS && !items.some(it => it.word === word)) items.push({ word, bold });
+            };
+            for (const reading of readings) {
+                for (const w of POSITION_WORDS[pos]) {
+                    if (items.length >= MAX_SUGGESTIONS) break;
+                    if (w.startsWith(reading)) add(w, reading.length);
+                }
+            }
+            if (!items.length) {
+                for (const reading of readings) {
+                    for (const w of nearSpellings(pos, reading)) add(w, sharedPrefix(w, reading));
+                }
+            }
+            showSuggestions(c, key, items);
         }
 
         // ---- Typing ----
@@ -1163,6 +1207,7 @@
             'You get four letters. Type a four-word sequence whose words start with those letters, in order: ' +
             'for I W T B, \u201cIt Was The Best\u201d. Each sequence scores a point for every time it appears ' +
             'within a sentence in our library of Project Gutenberg books, so common turns of phrase score big. ' +
+            'As you type, each box suggests only words that really occur in that position. ' +
             'Press space to move to the next word and Enter to submit. Find as many as you can!';
         const closeModal = () => { modal.style.display = 'none'; if (!state.revealed) focusCell(0); };
         $('info-btn').addEventListener('click', () => { modal.style.display = 'block'; });

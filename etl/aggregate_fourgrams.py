@@ -9,8 +9,10 @@ file, data/IWTB.json, holding:
   books:   every book the combination was seen in, popular books first, with
            the number of times the combination occurs in that book
   phrases: every four-word sequence, most frequent first, each with its total
-           count and the books it appears in (popular first), a per-book count
-           and one example sentence per book
+           count and number of books, then the books it appears in (popular
+           first) with a per-book count and one example sentence each.  By
+           default only the most popular book is listed for each sequence;
+           --max-books-per-phrase 0 lists them all
 
 plus data/_index.tsv (letters, count, n_phrases, n_books) so that a wrapper
 script can pick a puzzle without listing the directory.
@@ -18,32 +20,40 @@ script can pick a puzzle without listing the directory.
 Crosswalk: a sentence's "title" is "<Title>.<gutenberg id>.html"; that id keys
 gutenberg-metadata.json and matches /ebooks/<id> in top1000.json.
 
-The job runs in two phases so memory stays bounded on the full corpus:
+The input is read once, front to back, so it can be a plain file, a gzip file
+or a pipe ("-i -"; gzip is detected by its magic bytes either way).  Nothing
+seeks in it.  Memory stays bounded because the work is spread over gzipped
+files in --tmp-dir:
 
-  map     Workers scan book-aligned slices of the input in parallel and append
-          one record per (phrase, book) to shard files chosen by a hash of the
-          initials: phrase, book id, count, byte offset of an example sentence.
-  reduce  Each shard is aggregated in memory on its own, example sentences are
-          read back from the input by offset, and the per-combination files
-          are written.
-
-Example sentences are fetched by byte offset, so the input must be a plain
-(uncompressed) file.
+  map    The sentences are read in batches of whole books.  Workers append one
+         record per (sequence, book) to shard files chosen by a hash of the
+         initials (sequence, book id, count, id of an example sentence), and
+         save each batch's sentences to a store.
+  plan   Shards are aggregated in memory a few at a time, the pruning options
+         are applied, and the example sentences still needed are listed
+         against the batch that holds them.
+  join   Each batch's store is read once and its wanted sentences are handed
+         to the shard groups that asked for them.
+  write  Shards are aggregated again, now with their example sentences to
+         hand, and the per-combination files are written.
 
 Usage:
-  python3 aggregate_fourgrams.py                       # the 500k sample
-  python3 aggregate_fourgrams.py -i all_sentences.out --max-books-per-phrase 25
+  python3 aggregate_fourgrams.py                                # the 500k sample
+  python3 aggregate_fourgrams.py -i all_sentences.gz --min-phrase-books 2
+  pigz -dc all_sentences.gz | python3 aggregate_fourgrams.py -i - --keep-tmp
   python3 aggregate_fourgrams.py --reduce-only --max-books-per-phrase 10
 """
 
 import argparse
 import glob
+import gzip
 import json
 import multiprocessing as mp
 import os
 import re
 import shutil
 import sys
+import threading
 import time
 import unicodedata
 import zlib
@@ -160,50 +170,130 @@ def load_books(metadata_path, top_path, lang):
 
 
 # ---------------------------------------------------------------------------
-# Map phase
+# Reading the input
 # ---------------------------------------------------------------------------
 
-_G = {}  # per-process state set by the pool initializers
+# A sentence is identified by (batch << SID_BITS) | line index within the batch.
+SID_BITS = 24
+SID_MASK = (1 << SID_BITS) - 1
+BATCH_BYTES = 16 << 20        # a batch is cut at the first new book after this
+BATCH_BYTES_EARLY = 4 << 20   # ...but the first batches are small, to spread a small input
+BATCH_HARD_LIMIT = 256 << 20  # one enormous book is cut anyway (keeps line indexes in range)
 
 
-def shard_path(tmp_dir, shard, part):
-    return os.path.join(tmp_dir, "shard-%05d.%s" % (shard, part))
+def open_input(path):
+    """Opens a plain or gzipped file, or stdin for "-".  Returns a stream of
+    byte lines and a function describing how far through the file we are."""
+    if path == "-":
+        raw, size = sys.stdin.buffer, 0
+    else:
+        raw, size = open(path, "rb"), os.path.getsize(path)
+    stream = gzip.GzipFile(fileobj=raw) if raw.peek(2)[:2] == b"\x1f\x8b" else raw
+
+    def progress():
+        try:
+            return " (%.0f%% of input)" % (100.0 * raw.tell() / size) if size else ""
+        except (OSError, ValueError):
+            return ""
+    return stream, progress
 
 
-class ShardWriter:
-    """Buffers records per shard and appends them to this process's part files."""
+def tolerant_lines(stream, problems):
+    """Yields the stream's lines.  A gzip stream that is cut short or damaged
+    ends the input there, with a note in problems, instead of failing the run."""
+    try:
+        for line in stream:
+            yield line
+    except (EOFError, zlib.error, gzip.BadGzipFile) as e:
+        problems.append("the gzip input is truncated or damaged (%s); used what came before" % e)
 
-    def __init__(self, tmp_dir, nshards, flush_records=1_500_000):
-        self.tmp_dir = tmp_dir
-        self.nshards = nshards
-        self.part = "p%d" % os.getpid()
-        self.buffers = defaultdict(list)
-        self.buffered = 0
-        self.flush_records = flush_records
-        self.shard_of = {}
 
-    def add_book(self, gid, counts):
-        buffers, shard_of, nshards = self.buffers, self.shard_of, self.nshards
-        for phrase, (count, off, length) in counts.items():
-            a, b, c, d = phrase.split(" ")
-            combo = a[0] + b[0] + c[0] + d[0]
-            shard = shard_of.get(combo)
-            if shard is None:
-                shard = shard_of[combo] = zlib.crc32(combo.encode()) % nshards
-            buffers[shard].append("%s\t%d\t%d\t%d\t%d\n" % (phrase, gid, count, off, length))
-        self.buffered += len(counts)
-        if self.buffered >= self.flush_records:
-            self.flush()
+def read_batches(stream, slots, problems):
+    """Yields (batch number, bytes) where each batch holds whole books.  Takes a
+    slot before each one so that reading cannot run far ahead of the workers."""
+    lines, size, n = [], 0, 0
+    prefix = None  # the part of a line before its text: the same for a whole book
+    for line in tolerant_lines(stream, problems):
+        cut = False
+        if prefix is None or not line.startswith(prefix):
+            cut = size >= (BATCH_BYTES_EARLY if n < 32 else BATCH_BYTES)
+            i = line.find(b'"text":')
+            prefix = line[:i] if i > 0 else None
+        elif size >= BATCH_HARD_LIMIT:
+            cut = True
+        if cut:
+            slots.acquire()
+            yield n, b"".join(lines)
+            n += 1
+            lines, size = [], 0
+        lines.append(line)
+        size += len(line)
+    if lines:
+        slots.acquire()
+        yield n, b"".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Temporary files
+# ---------------------------------------------------------------------------
+
+def read_gz(path):
+    return gzip.open(path, "rt", encoding="utf-8", newline="\n")
+
+
+class Appender:
+    """Buffers lines per key and appends them, gzipped, to this process's own
+    file for that key (so that processes never write to the same file)."""
+
+    def __init__(self, directory, prefix, sort=False, level=1):
+        self.directory = directory
+        self.prefix = prefix
+        self.sort = sort
+        self.level = level
+        self.suffix = ".p%d.gz" % os.getpid()
+        self.buffers = defaultdict(list)  # key -> lines; callers append directly
 
     def flush(self):
-        for shard, lines in self.buffers.items():
-            with open(shard_path(self.tmp_dir, shard, self.part), "a", encoding="utf-8") as f:
+        for key, lines in self.buffers.items():
+            if self.sort:
+                lines.sort()  # neighbours share prefixes, so it compresses better
+            path = os.path.join(self.directory, "%s-%06d%s" % (self.prefix, key, self.suffix))
+            with gzip.open(path, "at", encoding="utf-8", newline="\n", compresslevel=self.level) as f:
                 f.write("".join(lines))
         self.buffers.clear()
-        self.buffered = 0
 
 
-def count_sentence(counts, text, off):
+def files_by_key(directory):
+    """Maps the number in each "<prefix>-<number>.<...>" file name to its paths."""
+    out = defaultdict(list)
+    for fn in sorted(os.listdir(directory)):
+        m = re.match(r"[a-z]+-(\d+)\.", fn)
+        if m:
+            out[int(m.group(1))].append(os.path.join(directory, fn))
+    return out
+
+
+def dir_size(directory):
+    return sum(os.path.getsize(os.path.join(directory, fn)) for fn in os.listdir(directory))
+
+
+# ---------------------------------------------------------------------------
+# Workers
+# ---------------------------------------------------------------------------
+
+_G = {}  # per-process state
+
+
+def init_worker(cfg, meta, excluded):
+    _G.update(cfg=cfg, meta=meta, excluded=excluded, shard_of={})
+    tmp = cfg["tmp_dir"]
+    # The shard files are the bulk of the working space, so they get real compression.
+    _G["shards"] = Appender(os.path.join(tmp, "shards"), "s", sort=True, level=6)
+    _G["want"] = Appender(os.path.join(tmp, "want"), "b")
+    _G["examples"] = Appender(os.path.join(tmp, "examples"), "g")
+
+
+def count_sentence(counts, text, sid):
     """Adds every four-word window of one sentence to a book's counts."""
     toks = tokenize(text)
     n = len(toks)
@@ -218,195 +308,155 @@ def count_sentence(counts, text, off):
         phrase = " ".join(toks[i:i + 4])
         e = counts.get(phrase)
         if e is None:
-            counts[phrase] = [1, off, length]
+            counts[phrase] = [1, sid, length]
         else:
             e[0] += 1
             if e[2] > GOOD_EXAMPLE_CHARS and length < e[2]:
-                e[1], e[2] = off, length  # a more readable example
+                e[1], e[2] = sid, length  # a more readable example
         added += 1
     return added
 
 
-def init_map(tmp_dir, nshards, excluded):
-    _G["writer"] = ShardWriter(tmp_dir, nshards)
-    _G["excluded"] = excluded
-
-
-def map_chunk(task):
-    """Processes the books that start in [start, end); slices are book-aligned."""
-    path, start, end = task
-    writer, excluded = _G["writer"], _G["excluded"]
+def map_batch(task):
+    """Counts the sequences in one batch of whole books."""
+    batch, blob = task
+    excluded, shard_of, shards = _G["excluded"], _G["shard_of"], _G["shards"]
+    nshards = _G["cfg"]["shards"]
     stats = defaultdict(int)
+    stored = []  # "line index \t sentence" for every sentence that was counted
 
     cur_key = None
     gid = None
     skip = True
     ended = False
-    header = None  # buffered (off, text) while looking for a START marker
+    header = None  # buffered (idx, text) while looking for a START marker
     counts = {}
+
+    def count(idx, text):
+        added = count_sentence(counts, text, (batch << SID_BITS) | idx)
+        if added:
+            stats["ngrams"] += added
+            stored.append("%d\t%s\n" % (idx, " ".join(text.split())))
 
     def finish_book():
         if skip:
             return
-        if header:
-            for off, text in header:
-                stats["ngrams"] += count_sentence(counts, text, off)
-        if counts:
-            writer.add_book(gid, counts)
-            stats["records"] += len(counts)
-            stats["books"] += 1
+        for idx, text in header or ():
+            count(idx, text)
+        if not counts:
+            return
+        buffers = shards.buffers
+        for phrase, (n, sid, _length) in counts.items():
+            a, b, c, d = phrase.split(" ")
+            combo = a[0] + b[0] + c[0] + d[0]
+            shard = shard_of.get(combo)
+            if shard is None:
+                shard = shard_of[combo] = zlib.crc32(combo.encode()) % nshards
+            buffers[shard].append("%s\t%d\t%d\t%x\n" % (phrase, gid, n, sid))
+        stats["records"] += len(counts)
+        stats["books"] += 1
 
-    with open(path, "rb") as f:
-        f.seek(start)
-        pos = start
-        while pos < end:
-            line = f.readline()
-            if not line:
-                break
-            off = pos
-            pos += len(line)
-            try:
-                d = json.loads(line)
-                key = (d["doc_id"], d["title"])
-                text = d["text"]
-            except (ValueError, KeyError, TypeError):
-                stats["bad_lines"] += 1
-                continue
-            stats["sentences"] += 1
-            if key != cur_key:
-                finish_book()
-                cur_key = key
-                counts = {}
-                header = []
-                ended = False
-                gid = gutenberg_id(key[1])
-                if gid is None:
-                    skip = True
-                    stats["books_without_id"] += 1
-                elif gid in excluded:
-                    skip = True
-                    stats["books_other_language"] += 1
-                else:
-                    skip = False
-            if skip or ended:
-                stats["sentences_skipped"] += 1
-                continue
-            if "utenberg" in text or "UTENBERG" in text:
-                stats["sentences_skipped"] += 1
-                if END_MARK.search(text):
-                    ended = True
-                elif header is not None and START_MARK.search(text):
-                    stats["sentences_skipped"] += len(header)
-                    header = None  # drop the front matter before the marker
-                continue
-            if header is not None:
-                header.append((off, text))
-                if len(header) >= HEADER_WINDOW:
-                    for o, t in header:
-                        stats["ngrams"] += count_sentence(counts, t, o)
-                    header = None
-                continue
-            stats["ngrams"] += count_sentence(counts, text, off)
+    for idx, line in enumerate(blob.split(b"\n")):
+        if not line:
+            continue
+        try:
+            d = json.loads(line)
+            key = (d["doc_id"], d["title"])
+            text = d["text"]
+        except (ValueError, KeyError, TypeError):
+            stats["bad_lines"] += 1
+            continue
+        stats["sentences"] += 1
+        if key != cur_key:
+            finish_book()
+            cur_key = key
+            counts = {}
+            header = []
+            ended = False
+            gid = gutenberg_id(key[1])
+            if gid is None:
+                skip = True
+                stats["books_without_id"] += 1
+            elif gid in excluded:
+                skip = True
+                stats["books_other_language"] += 1
+            else:
+                skip = False
+        if skip or ended:
+            stats["sentences_skipped"] += 1
+            continue
+        if "utenberg" in text or "UTENBERG" in text:
+            stats["sentences_skipped"] += 1
+            if END_MARK.search(text):
+                ended = True
+            elif header is not None and START_MARK.search(text):
+                stats["sentences_skipped"] += len(header)
+                header = None  # drop the front matter before the marker
+            continue
+        if header is not None:
+            header.append((idx, text))
+            if len(header) >= HEADER_WINDOW:
+                for i, t in header:
+                    count(i, t)
+                header = None
+            continue
+        count(idx, text)
     finish_book()
-    writer.flush()
+    shards.flush()
+    path = os.path.join(_G["cfg"]["tmp_dir"], "store", "b-%06d.gz" % batch)
+    with gzip.open(path, "wt", encoding="utf-8", newline="\n") as f:
+        f.write("".join(stored))
     return dict(stats)
 
 
-def book_aligned_slices(path, target_bytes):
-    """Cuts the file into slices of about target_bytes that start where a new
-    book starts, so each worker sees whole books."""
-    size = os.path.getsize(path)
-    bounds = [0]
-    with open(path, "rb") as f:
-        target = target_bytes
-        while target < size:
-            f.seek(target)
-            f.readline()  # finish the line we landed in
-            pos = f.tell()
-            first = None
-            while True:
-                line = f.readline()
-                if not line:
-                    pos = size
-                    break
-                try:
-                    d = json.loads(line)
-                    key = (d["doc_id"], d["title"])
-                except (ValueError, KeyError, TypeError):
-                    key = first
-                if first is None:
-                    first = key
-                elif key != first:
-                    break  # this line opens a new book
-                pos += len(line)
-            if pos >= size:
-                break
-            if pos > bounds[-1]:
-                bounds.append(pos)
-            target = max(target, pos) + target_bytes
-    bounds.append(size)
-    return [(path, bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
-
-
-# ---------------------------------------------------------------------------
-# Reduce phase
-# ---------------------------------------------------------------------------
-
-def init_reduce(cfg, meta):
-    _G["cfg"] = cfg
-    _G["meta"] = meta
-    _G["src"] = open(cfg["input"], "rb")
-
-
-def reduce_shard(shard):
-    cfg, meta, src = _G["cfg"], _G["meta"], _G["src"]
-    min_count = cfg["min_phrase_count"]
-    min_books = cfg["min_phrase_books"]
-    max_books = cfg["max_books_per_phrase"]
-    max_phrases = cfg["max_phrases"]
-
-    # combo -> phrase -> {book id: [count, offset, sentence length]}
+def aggregate(shard_files):
+    """Returns combo -> phrase -> {book id: [count, sentence id]}."""
     combos = defaultdict(dict)
-    for fn in glob.glob(shard_path(cfg["tmp_dir"], shard, "*")):
-        with open(fn, encoding="utf-8") as f:
+    for fn in shard_files:
+        with read_gz(fn) as f:
             for line in f:
-                phrase, gid, count, off, length = line.rstrip("\n").split("\t")
+                phrase, gid, count, sid = line.rstrip("\n").split("\t")
                 a, b, c, d = phrase.split(" ")
                 by_phrase = combos[(a[0] + b[0] + c[0] + d[0]).upper()]
                 by_book = by_phrase.get(phrase)
                 if by_book is None:
                     by_book = by_phrase[phrase] = {}
-                gid, count, off, length = int(gid), int(count), int(off), int(length)
+                gid, count = int(gid), int(count)
                 e = by_book.get(gid)
                 if e is None:
-                    by_book[gid] = [count, off, length]
-                else:  # a book split across slices or files
+                    by_book[gid] = [count, int(sid, 16)]
+                else:  # a book split across batches: keep its first example
                     e[0] += count
-                    if e[2] > GOOD_EXAMPLE_CHARS and length < e[2]:
-                        e[1], e[2] = off, length
+    return combos
 
-    def popularity(gid):
-        m = meta.get(gid)
-        return m[2] if m and m[2] else 1 << 30
 
-    index_rows = []
+def popularity(gid):
+    m = _G["meta"].get(gid)
+    return m[2] if m and m[2] else 1 << 30
+
+
+def select(combos):
+    """Applies the pruning options.  Yields, per combination that survives,
+    (letters, total count, {book id: count}, sequences) where each sequence is
+    (phrase, count, number of books, [(book id, [count, sentence id])])
+    with the books in the order they will be listed."""
+    cfg = _G["cfg"]
+    min_count, min_books = cfg["min_phrase_count"], cfg["min_phrase_books"]
+    max_books, max_phrases = cfg["max_books_per_phrase"], cfg["max_phrases"]
     for combo, by_phrase in combos.items():
         phrases = []
         for phrase, by_book in by_phrase.items():
             count = sum(e[0] for e in by_book.values())
-            if count < min_count or len(by_book) < min_books:
-                continue
-            phrases.append((phrase, count, by_book))
+            if count >= min_count and len(by_book) >= min_books:
+                phrases.append((phrase, count, by_book))
         if not phrases:
             continue
         phrases.sort(key=lambda p: (-p[1], -len(p[2]), p[0]))
         if max_phrases:
             phrases = phrases[:max_phrases]
-
         total = 0
         combo_books = defaultdict(int)
-        wanted = {}  # offset -> example text
-        out_phrases = []
+        out = []
         for phrase, count, by_book in phrases:
             total += count
             for gid, e in by_book.items():
@@ -414,17 +464,63 @@ def reduce_shard(shard):
             ordered = sorted(by_book.items(), key=lambda kv: (popularity(kv[0]), -kv[1][0], kv[0]))
             if max_books:
                 ordered = ordered[:max_books]
-            for gid, e in ordered:
-                wanted[e[1]] = None
-            out_phrases.append((phrase, count, len(by_book), ordered))
+            out.append((phrase, count, len(by_book), ordered))
+        yield combo, total, combo_books, out
 
-        for off in sorted(wanted):
-            src.seek(off)
-            try:
-                wanted[off] = " ".join(json.loads(src.readline())["text"].split())
-            except (ValueError, KeyError):
-                wanted[off] = ""
 
+def plan_group(task):
+    """Lists, per batch, the example sentences this group of shards will need."""
+    group, shard_files = task
+    wanted = set()
+    for _combo, _total, _books, phrases in select(aggregate(shard_files)):
+        for _phrase, _count, _n_books, ordered in phrases:
+            for _gid, e in ordered:
+                wanted.add(e[1])
+    want = _G["want"]
+    for sid in wanted:
+        want.buffers[sid >> SID_BITS].append("%d\t%d\n" % (sid & SID_MASK, group))
+    want.flush()
+    return len(wanted)
+
+
+def join_batch(task):
+    """Hands one batch's wanted sentences to the groups that asked for them."""
+    batch, want_files = task
+    want = defaultdict(list)  # line index -> groups
+    for fn in want_files:
+        with read_gz(fn) as f:
+            for line in f:
+                idx, group = line.split("\t")
+                want[int(idx)].append(int(group))
+    examples = _G["examples"]
+    found = 0
+    with read_gz(os.path.join(_G["cfg"]["tmp_dir"], "store", "b-%06d.gz" % batch)) as f:
+        for line in f:
+            idx, text = line.split("\t", 1)
+            idx = int(idx)
+            groups = want.get(idx)
+            if groups:
+                out = "%d\t%s" % ((batch << SID_BITS) | idx, text)
+                for group in groups:
+                    examples.buffers[group].append(out)
+                found += len(groups)
+    examples.flush()
+    return found
+
+
+def write_group(task):
+    """Writes the combination files for one group of shards."""
+    group, shard_files, example_files = task
+    meta, out_dir = _G["meta"], _G["cfg"]["out_dir"]
+    texts = {}
+    for fn in example_files:
+        with read_gz(fn) as f:
+            for line in f:
+                sid, text = line.rstrip("\n").split("\t", 1)
+                texts[int(sid)] = text
+
+    index_rows = []
+    for combo, total, combo_books, phrases in select(aggregate(shard_files)):
         books = []
         for gid, n in sorted(combo_books.items(), key=lambda kv: (popularity(kv[0]), -kv[1], kv[0])):
             m = meta.get(gid) or ["Project Gutenberg ebook #%d" % gid, "", 0, 0]
@@ -433,11 +529,10 @@ def reduce_shard(shard):
                 b["rank"] = m[2]
                 b["downloads"] = m[3]
             books.append(b)
-
         doc = {
             "letters": combo,
             "count": total,
-            "n_phrases": len(out_phrases),
+            "n_phrases": len(phrases),
             "n_books": len(books),
             "books": books,
             "phrases": [
@@ -445,14 +540,14 @@ def reduce_shard(shard):
                     "phrase": phrase,
                     "count": count,
                     "n_books": n_books,
-                    "books": [{"id": gid, "count": e[0], "example": wanted[e[1]]} for gid, e in ordered],
+                    "books": [{"id": gid, "count": e[0], "example": texts.get(e[1], "")} for gid, e in ordered],
                 }
-                for phrase, count, n_books, ordered in out_phrases
+                for phrase, count, n_books, ordered in phrases
             ],
         }
-        with open(os.path.join(cfg["out_dir"], combo + ".json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(out_dir, combo + ".json"), "w", encoding="utf-8") as f:
             json.dump(doc, f, ensure_ascii=False, separators=(",", ":"))
-        index_rows.append((combo, total, len(out_phrases), len(books)))
+        index_rows.append((combo, total, len(phrases), len(books)))
     return index_rows
 
 
@@ -464,95 +559,152 @@ def log(msg):
     print(time.strftime("%H:%M:%S ") + msg, file=sys.stderr, flush=True)
 
 
+def group_shards(shard_files, workers):
+    """Groups shards into reduce tasks of bounded size, whatever the input size
+    turned out to be.  Returns a list of file lists."""
+    sizes = {s: sum(os.path.getsize(fn) for fn in files) for s, files in shard_files.items()}
+    budget = max(1 << 20, min(16 << 20, sum(sizes.values()) // (workers * 2) or 1))
+    groups, cur, acc = [], [], 0
+    for shard in sorted(shard_files):
+        if cur and acc + sizes[shard] > budget:
+            groups.append(cur)
+            cur, acc = [], 0
+        cur.extend(shard_files[shard])
+        acc += sizes[shard]
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def run_phase(pool, name, func, tasks, total=None, every=10, extra=None):
+    """Runs tasks through the pool, logging progress; yields each result."""
+    total = total if total is not None else len(tasks)
+    for i, result in enumerate(pool.imap_unordered(func, tasks), 1):
+        yield result
+        if i % every == 0 or i == total:
+            log("%s: %d%s done%s" % (name, i, "/%d" % total if total else "", extra() if extra else ""))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("-i", "--input", default=os.path.join(HERE, "gutenberg_sentences.out"),
-                    help="JSON-lines sentences file (uncompressed)")
+                    help="JSON-lines sentences, plain or gzipped; '-' reads stdin")
     ap.add_argument("-o", "--out-dir", default=os.path.join(HERE, "..", "data"))
     ap.add_argument("--metadata", default=os.path.join(HERE, "gutenberg-metadata.json"))
     ap.add_argument("--top", default=os.path.join(HERE, "top1000.json"))
     ap.add_argument("--lang", default="en", help="keep books in this language ('' keeps all)")
-    ap.add_argument("--tmp-dir", default=os.path.join(HERE, "tmp_shards"))
+    ap.add_argument("--tmp-dir", default=os.path.join(HERE, "tmp_shards"),
+                    help="working files; needs room for several times the gzipped input")
     ap.add_argument("-j", "--workers", type=int, default=os.cpu_count() or 4)
-    ap.add_argument("--shards", type=int, default=0,
-                    help="number of shards (default: one per 8 MB of input, at least 16)")
+    ap.add_argument("--shards", type=int, default=4096,
+                    help="number of shard files per worker; they are regrouped by size afterwards")
     ap.add_argument("--min-phrase-count", type=int, default=1,
                     help="drop sequences seen fewer times than this")
     ap.add_argument("--min-phrase-books", type=int, default=1,
                     help="drop sequences seen in fewer books than this")
-    ap.add_argument("--max-books-per-phrase", type=int, default=0,
+    ap.add_argument("--max-books-per-phrase", type=int, default=1,
                     help="list (with examples) only the N most popular books per sequence; "
-                         "count and n_books still cover all of them (0 = all)")
+                         "count and n_books still cover all of them (default 1, 0 = all)")
     ap.add_argument("--max-phrases", type=int, default=0,
                     help="keep only the N most frequent sequences per combination (0 = all)")
     ap.add_argument("--clean", action="store_true", help="delete existing combination files first")
-    ap.add_argument("--keep-tmp", action="store_true", help="keep the shard files for --reduce-only")
+    ap.add_argument("--keep-tmp", action="store_true", help="keep the working files for --reduce-only")
     ap.add_argument("--reduce-only", action="store_true",
-                    help="reuse shard files kept by an earlier run (same input file)")
+                    help="skip reading the input: reuse working files kept by an earlier run, "
+                         "for instance to try other pruning options")
     args = ap.parse_args()
 
-    args.input = os.path.abspath(args.input)
     args.out_dir = os.path.abspath(args.out_dir)
     args.tmp_dir = os.path.abspath(args.tmp_dir)
-    if args.input.endswith(".gz"):
-        sys.exit("The input must be uncompressed: examples are read back by byte offset.")
     os.makedirs(args.out_dir, exist_ok=True)
+    tmp = {name: os.path.join(args.tmp_dir, name) for name in ("shards", "store", "want", "examples")}
+    state_path = os.path.join(args.tmp_dir, "state.json")
     t0 = time.time()
+
+    if args.reduce_only:
+        if not os.path.exists(state_path):
+            sys.exit("No finished map phase in %s; run without --reduce-only (and with --keep-tmp) first."
+                     % args.tmp_dir)
+        with open(state_path) as f:
+            args.shards = json.load(f)["shards"]
+        for name in ("want", "examples"):
+            shutil.rmtree(tmp[name], ignore_errors=True)
+            os.makedirs(tmp[name])
+    else:
+        if args.input != "-" and not os.path.exists(args.input):
+            sys.exit("No such input: " + args.input)
+        if os.path.exists(args.tmp_dir):
+            shutil.rmtree(args.tmp_dir)
+        for path in tmp.values():
+            os.makedirs(path)
 
     log("loading book metadata")
     meta, excluded = load_books(args.metadata, args.top, args.lang)
     log("%d books in metadata, %d excluded by language, %d ranked popular"
         % (len(meta) + len(excluded), len(excluded), sum(1 for m in meta.values() if m[2])))
 
-    state_path = os.path.join(args.tmp_dir, "state.json")
-    if args.reduce_only:
-        if not os.path.exists(state_path):
-            sys.exit("No shard files in %s; run without --reduce-only first." % args.tmp_dir)
-        with open(state_path) as f:
-            state = json.load(f)
-        if state["input"] != args.input or state["size"] != os.path.getsize(args.input):
-            sys.exit("The shard files were built from a different input (%s)." % state["input"])
-        nshards = state["shards"]
-    else:
-        size = os.path.getsize(args.input)
-        nshards = args.shards or max(16, size // (8 << 20))
-        if os.path.exists(args.tmp_dir):
-            shutil.rmtree(args.tmp_dir)
-        os.makedirs(args.tmp_dir)
-        slices = book_aligned_slices(args.input, max(4 << 20, min(64 << 20, size // (args.workers * 4) or 1)))
-        log("map: %d slices, %d shards, %d workers" % (len(slices), nshards, args.workers))
-        totals = defaultdict(int)
-        with mp.Pool(args.workers, init_map, (args.tmp_dir, nshards, excluded)) as pool:
-            for i, stats in enumerate(pool.imap_unordered(map_chunk, slices), 1):
-                for k, v in stats.items():
-                    totals[k] += v
-                if i % 10 == 0 or i == len(slices):
-                    log("map: %d/%d slices, %d sentences, %d four-word windows"
-                        % (i, len(slices), totals["sentences"], totals["ngrams"]))
-        for k in sorted(totals):
-            log("  %-22s %d" % (k, totals[k]))
-        with open(state_path, "w") as f:
-            json.dump({"input": args.input, "size": size, "shards": nshards}, f)
-
-    if args.clean:
-        removed = 0
-        for fn in glob.glob(os.path.join(args.out_dir, "[A-Z][A-Z][A-Z][A-Z].json")):
-            os.remove(fn)
-            removed += 1
-        log("removed %d existing files from %s" % (removed, args.out_dir))
-
     cfg = {
-        "input": args.input, "tmp_dir": args.tmp_dir, "out_dir": args.out_dir,
+        "tmp_dir": args.tmp_dir, "out_dir": args.out_dir, "shards": args.shards,
         "min_phrase_count": args.min_phrase_count, "min_phrase_books": args.min_phrase_books,
         "max_books_per_phrase": args.max_books_per_phrase, "max_phrases": args.max_phrases,
     }
-    log("reduce: %d shards" % nshards)
-    index = []
-    with mp.Pool(args.workers, init_reduce, (cfg, meta)) as pool:
-        for i, rows in enumerate(pool.imap_unordered(reduce_shard, range(nshards)), 1):
+    # close() + join() rather than the context manager, which would terminate
+    # the workers; every task flushes its own files before returning.
+    pool = mp.Pool(args.workers, init_worker, (cfg, meta, excluded))
+    slots = threading.Semaphore(args.workers * 2)  # batches read but not yet counted
+    try:
+        if not args.reduce_only:
+            log("map: reading %s with %d workers" % ("stdin" if args.input == "-" else args.input, args.workers))
+            stream, progress = open_input(args.input)
+            totals = defaultdict(int)
+            problems = []
+
+            def status():
+                return ", %d sentences, %d four-word windows%s" % (totals["sentences"], totals["ngrams"], progress())
+
+            for stats in run_phase(pool, "map", map_batch, read_batches(stream, slots, problems), total=0, extra=status):
+                slots.release()
+                for k, v in stats.items():
+                    totals[k] += v
+            log("map: finished%s" % status())
+            for k in sorted(totals):
+                log("  %-22s %d" % (k, totals[k]))
+            for problem in problems:
+                log("WARNING: " + problem)
+            if not totals["records"]:
+                sys.exit("No sequences found: is the input JSON lines with doc_id, title and text?")
+            with open(state_path, "w") as f:
+                json.dump({"shards": args.shards}, f)
+
+        groups = group_shards(files_by_key(tmp["shards"]), args.workers)
+        log("plan: %d shard groups" % len(groups))
+        wanted = sum(run_phase(pool, "plan", plan_group, list(enumerate(groups))))
+
+        want_files = files_by_key(tmp["want"])
+        log("join: %d example sentences wanted from %d batches" % (wanted, len(want_files)))
+        found = sum(run_phase(pool, "join", join_batch, sorted(want_files.items())))
+        if found != wanted:
+            log("WARNING: only %d of %d example sentences were found in the store" % (found, wanted))
+
+        if args.clean:
+            removed = 0
+            for fn in glob.glob(os.path.join(args.out_dir, "[A-Z][A-Z][A-Z][A-Z].json")):
+                os.remove(fn)
+                removed += 1
+            log("removed %d existing files from %s" % (removed, args.out_dir))
+
+        example_files = files_by_key(tmp["examples"])
+        tasks = [(g, files, example_files.get(g, [])) for g, files in enumerate(groups)]
+        index = []
+        for rows in run_phase(pool, "write", write_group, tasks):
             index.extend(rows)
-            if i % 10 == 0 or i == nshards:
-                log("reduce: %d/%d shards, %d combinations written" % (i, nshards, len(index)))
+        pool.close()
+        pool.join()
+    except BaseException:
+        for _ in range(args.workers * 4):
+            slots.release()  # unblock the reader so that the pool can shut down
+        pool.terminate()
+        raise
 
     index.sort(key=lambda r: (-r[1], r[0]))
     with open(os.path.join(args.out_dir, "_index.tsv"), "w", encoding="utf-8") as f:
@@ -560,6 +712,7 @@ def main():
         for row in index:
             f.write("%s\t%d\t%d\t%d\n" % row)
 
+    log("working files: " + ", ".join("%s %.0f MB" % (name, dir_size(path) / 1e6) for name, path in tmp.items()))
     if not (args.keep_tmp or args.reduce_only):
         shutil.rmtree(args.tmp_dir)
     log("done: %d combinations (of 456976 possible), %d sequences, %d occurrences in %.0fs -> %s"
