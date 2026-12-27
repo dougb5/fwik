@@ -1,0 +1,1203 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fwik: a four-word game</title>
+    <meta property="og:title" content="Fwik: a four-word game">
+    <meta property="og:description" content="Four letters. How many four-word sequences from classic books can you find?">
+    <meta property="og:type" content="website">
+    <link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@500&family=Nunito:wght@400;600;700&family=Lora:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --tile-size: 50px;
+            --tile-font-size: 1.5rem;
+            --bg-color: #121212;
+            --text-color: #e0e0e0;
+            --primary-color: #42a5f5;
+            --secondary-color: #66bb6a;
+            --error-color: #cf6679;
+            --tile-bg: #1e1e1e;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            margin: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+        }
+
+        a {
+            color: white;
+        }
+
+        /* Title */
+        .title-container {
+            display: flex;
+            justify-content: center;
+            gap: 10px;
+            margin-top: 20px;
+            margin-bottom: 14px;
+            align-items: center;
+        }
+
+        .title-tile {
+            width: 50px;
+            height: 50px;
+            background-color: #ffb300;
+            background-image:
+                repeating-linear-gradient(45deg, rgba(0, 0, 0, 0.05) 0px, rgba(0, 0, 0, 0.05) 2px, transparent 2px, transparent 6px),
+                linear-gradient(to bottom, rgba(255, 255, 255, 0.4), rgba(0, 0, 0, 0.1));
+            border: 1px solid #e65100;
+            border-bottom-width: 3px;
+            border-radius: 2px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-size: 2rem;
+            font-weight: 400;
+            color: #3e2723;
+            text-shadow: 0 1px 0 rgba(255, 255, 255, 0.4);
+            user-select: none;
+            box-shadow: 1px 1px 2px rgba(0, 0, 0, 0.3);
+            margin: 0 -1px;
+        }
+
+        .name-container {
+            margin: 0 auto 16px auto;
+            padding: 0 16px;
+            color: grey;
+            text-align: center;
+        }
+
+        /* Score bar */
+        .score-container {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            width: 340px;
+            max-width: 94%;
+            margin: 0 auto 8px auto;
+            color: grey;
+            font-size: 1.2rem;
+        }
+
+        .score-display {
+            position: relative;
+            border: 2px solid #444;
+            border-radius: 10px;
+            color: #aaa;
+            padding: 5px 9px;
+            display: flex;
+            align-items: center;
+            font-size: 0.9rem;
+        }
+
+        #score {
+            color: white;
+            margin-left: 5px;
+        }
+
+        #score-anim {
+            position: absolute;
+            left: 100%;
+            top: 0;
+            margin-left: 8px;
+            color: var(--secondary-color);
+            font-weight: bold;
+            white-space: nowrap;
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        #score-anim.go {
+            animation: floatAway 1.4s ease-out;
+        }
+
+        @keyframes floatAway {
+            0% { opacity: 0; transform: translateY(8px); }
+            20% { opacity: 1; transform: translateY(0); }
+            100% { opacity: 0; transform: translateY(-22px); }
+        }
+
+        .icon-btn {
+            background: none;
+            border: 2px solid #363636;
+            color: #aaa;
+            border-radius: 8px;
+            padding: 5px 9px;
+            font-size: 0.9rem;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-family: 'Segoe UI', sans-serif;
+            transition: all 0.2s;
+        }
+
+        .icon-btn:hover {
+            color: #fff;
+            border-color: #888;
+            background-color: rgba(255, 255, 255, 0.1);
+        }
+
+        .icon-btn:disabled {
+            opacity: 0.4;
+            cursor: default;
+        }
+
+        .icon-btn.share {
+            border-color: var(--secondary-color);
+            color: var(--secondary-color);
+        }
+
+        .progress {
+            width: 340px;
+            max-width: 94%;
+            margin: 0 auto 22px auto;
+            font-size: 0.8rem;
+            color: #777;
+            text-align: center;
+        }
+
+        .progress-track {
+            height: 4px;
+            background: #2c2c2c;
+            border-radius: 2px;
+            overflow: hidden;
+            margin-bottom: 5px;
+        }
+
+        #progress-bar {
+            height: 100%;
+            width: 0;
+            background: var(--secondary-color);
+            transition: width 0.5s ease;
+        }
+
+        /* The four words */
+        .guess-form {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+            gap: 10px;
+            width: 94%;
+            max-width: 780px;
+            margin: 0 auto 12px auto;
+            align-items: start;
+        }
+
+        .word-cell {
+            position: relative;
+            display: flex;
+            min-width: 0;
+        }
+
+        .tile {
+            flex: 0 0 var(--tile-size);
+            width: var(--tile-size);
+            height: var(--tile-size);
+            box-sizing: border-box;
+            /* Wood texture, as on Cadgy's tiles */
+            background-color: #f4e4bc;
+            background-image:
+                repeating-linear-gradient(45deg, rgba(139, 69, 19, 0.05) 0px, rgba(139, 69, 19, 0.05) 2px, transparent 2px, transparent 6px),
+                linear-gradient(to bottom, rgba(255, 255, 255, 0.3), rgba(0, 0, 0, 0.05));
+            border: 1px solid #8b5a2b;
+            border-bottom-width: 3px;
+            border-radius: 6px 0 0 6px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-size: var(--tile-font-size);
+            font-weight: 800;
+            font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+            color: #3e2723;
+            text-shadow: 0 1px 0 rgba(255, 255, 255, 0.5);
+            user-select: none;
+            box-shadow: 1px 1px 3px rgba(0, 0, 0, 0.3);
+            cursor: text;
+        }
+
+        .tile.pulse {
+            animation: tilePulse 0.35s ease-out;
+        }
+
+        @keyframes tilePulse {
+            0% { filter: brightness(1.5); transform: scale(1.12); }
+            100% { filter: brightness(1); transform: scale(1); }
+        }
+
+        .word-cell input {
+            flex: 1;
+            min-width: 0;
+            width: 100%;
+            height: var(--tile-size);
+            box-sizing: border-box;
+            background: var(--tile-bg);
+            color: #fff;
+            border: 1px solid #444;
+            border-left: none;
+            border-bottom-width: 3px;
+            border-radius: 0 6px 6px 0;
+            padding: 0 8px 0 6px;
+            font-size: 1.35rem;
+            font-family: 'Atkinson Hyperlegible', 'Segoe UI', sans-serif;
+            letter-spacing: 0.5px;
+            outline: none;
+        }
+
+        .word-cell input:focus {
+            border-color: var(--primary-color);
+        }
+
+        .word-cell input:disabled {
+            opacity: 0.5;
+        }
+
+        #enter-btn {
+            height: var(--tile-size);
+            padding: 0 14px;
+            font-size: 1rem;
+        }
+
+        .suggestions {
+            position: absolute;
+            top: calc(100% + 4px);
+            left: 0;
+            right: 0;
+            min-width: 150px;
+            margin: 0;
+            padding: 4px 0;
+            list-style: none;
+            background: #222;
+            border: 1px solid #444;
+            border-radius: 6px;
+            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.6);
+            z-index: 50;
+            display: none;
+        }
+
+        .suggestions.open {
+            display: block;
+        }
+
+        .suggestions li {
+            padding: 7px 12px;
+            font-size: 1.05rem;
+            color: #ccc;
+            cursor: pointer;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .suggestions li b {
+            color: #fff;
+        }
+
+        .suggestions li.active,
+        .suggestions li:hover {
+            background: rgba(66, 165, 245, 0.25);
+        }
+
+        .message {
+            font-size: 1.2rem;
+            min-height: 1.6rem;
+            margin: 4px 30px 20px 30px;
+            text-align: center;
+            color: var(--secondary-color);
+        }
+
+        .message.error {
+            color: var(--error-color);
+        }
+
+        .message.hint {
+            color: grey;
+        }
+
+        @keyframes shake {
+            0%, 100% { transform: translateX(0); }
+            20% { transform: translateX(-6px); }
+            40% { transform: translateX(6px); }
+            60% { transform: translateX(-4px); }
+            80% { transform: translateX(4px); }
+        }
+
+        .shake {
+            animation: shake 0.35s;
+        }
+
+        /* Ledger */
+        .found-container {
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+            width: 94%;
+            max-width: 640px;
+            margin-bottom: 30px;
+        }
+
+        .found-section {
+            background-color: #2c2c2c;
+            border-radius: 8px;
+            padding: 10px;
+        }
+
+        .found-header {
+            font-weight: bold;
+            margin-bottom: 10px;
+            border-bottom: 2px solid #444;
+            padding-bottom: 5px;
+            text-align: center;
+        }
+
+        .popular .found-header {
+            color: var(--secondary-color);
+            border-bottom-color: var(--secondary-color);
+        }
+
+        .rare .found-header {
+            color: var(--primary-color);
+            border-bottom-color: var(--primary-color);
+        }
+
+        .found-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .found-empty {
+            color: #777;
+            text-align: center;
+            padding: 8px 0 4px 0;
+            font-size: 0.95rem;
+        }
+
+        .found-item {
+            background-color: #333;
+            padding: 9px 12px;
+            border-radius: 4px;
+            border-left: 3px solid #555;
+        }
+
+        .popular .found-item {
+            background-color: rgba(27, 94, 32, 0.3);
+            border-left-color: var(--secondary-color);
+        }
+
+        .rare .found-item {
+            background-color: rgba(13, 71, 161, 0.3);
+            border-left-color: var(--primary-color);
+        }
+
+        .found-item.fresh {
+            animation: flourish 0.7s ease-out;
+        }
+
+        @keyframes flourish {
+            0% { transform: scale(0.96); filter: brightness(1.8); }
+            100% { transform: scale(1); filter: brightness(1); }
+        }
+
+        .seq-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: 10px;
+        }
+
+        .seq-phrase {
+            font-size: 1.1rem;
+            font-weight: bold;
+        }
+
+        .popular .seq-phrase {
+            color: #a5d6a7;
+        }
+
+        .rare .seq-phrase {
+            color: #90caf9;
+        }
+
+        .seq-phrase b {
+            color: #ffb300;
+        }
+
+        .seq-count {
+            color: #aaa;
+            font-size: 0.85rem;
+            white-space: nowrap;
+        }
+
+        .seq-count strong {
+            color: #fff;
+        }
+
+        .seq-example {
+            font-family: 'Lora', Georgia, serif;
+            font-size: 0.98rem;
+            line-height: 1.5;
+            color: #ddd;
+            margin: 7px 0 3px 0;
+        }
+
+        .seq-example mark {
+            background: rgba(255, 179, 0, 0.22);
+            color: #ffe082;
+            border-radius: 3px;
+            padding: 0 2px;
+        }
+
+        .seq-source {
+            font-size: 0.85rem;
+            color: #999;
+        }
+
+        .seq-source a {
+            color: #ccc;
+        }
+
+        .seq-more {
+            margin-top: 8px;
+            font-size: 0.85rem;
+            color: #aaa;
+        }
+
+        .seq-more summary {
+            cursor: pointer;
+        }
+
+        .seq-more .seq-example {
+            font-size: 0.92rem;
+            margin-top: 10px;
+        }
+
+        #credit {
+            margin: 0 16px 50px 16px;
+            color: grey;
+            font-size: 0.85rem;
+            text-align: center;
+        }
+
+        #credit a {
+            color: #aaa;
+        }
+
+        /* Modal */
+        .modal {
+            display: none;
+            position: fixed;
+            z-index: 3000;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            overflow: auto;
+            background-color: rgba(0, 0, 0, 0.7);
+            backdrop-filter: blur(3px);
+        }
+
+        .modal-content {
+            background-color: #222;
+            margin: 12vh auto;
+            padding: 24px;
+            border: 1px solid #444;
+            border-radius: 12px;
+            width: 80%;
+            max-width: 480px;
+            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6);
+        }
+
+        .modal-content h2 {
+            margin-top: 0;
+            color: var(--primary-color);
+        }
+
+        .modal-content p {
+            line-height: 1.6;
+        }
+
+        .close-btn {
+            color: #aaa;
+            float: right;
+            font-size: 28px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+
+        .close-btn:hover {
+            color: #fff;
+        }
+
+        #lets-play-btn {
+            display: block;
+            margin: 18px auto 0 auto;
+            padding: 9px 22px;
+            font-size: 1rem;
+            color: #fff;
+            border-color: var(--secondary-color);
+        }
+
+        @media (max-width: 640px) {
+            .guess-form {
+                grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+            }
+
+            #enter-btn {
+                grid-column: 1 / -1;
+                height: 42px;
+            }
+
+            .modal-content {
+                width: 84%;
+                margin: 8vh auto;
+            }
+        }
+    </style>
+</head>
+
+<body>
+    <div class="title-container" title="Fwik: four words, found in books">
+        <div class="title-tile">F</div>
+        <div class="title-tile">W</div>
+        <div class="title-tile">I</div>
+        <div class="title-tile">K</div>
+    </div>
+    <div class="name-container" id="game-instance-name"></div>
+
+    <div class="score-container">
+        <span class="score-display">Score: <span id="score">0</span><span id="score-anim"></span></span>
+        <button id="reveal-btn" class="icon-btn" type="button" title="Give up and see the most common sequences">Reveal</button>
+        <button id="new-btn" class="icon-btn" type="button" title="Play a different set of letters" hidden>New letters</button>
+        <button id="info-btn" class="icon-btn" type="button" title="How to play">?</button>
+    </div>
+    <div class="progress">
+        <div class="progress-track"><div id="progress-bar"></div></div>
+        <span id="progress-label"></span>
+    </div>
+
+    <form id="guess-form" class="guess-form" autocomplete="off">
+        <!-- Four letter-and-input cells are built here -->
+        <button id="enter-btn" class="icon-btn share" type="submit">Enter</button>
+    </form>
+    <div class="message hint" id="message"></div>
+
+    <div class="found-container">
+        <div class="found-section popular">
+            <div class="found-header">Your sequences (<span id="found-count">0</span>/<span id="total-count">0</span>)</div>
+            <div class="found-list" id="found-list"></div>
+        </div>
+        <div class="found-section rare" id="missed-section" hidden>
+            <div class="found-header">Most common sequences you missed</div>
+            <div class="found-list" id="missed-list"></div>
+        </div>
+    </div>
+
+    <div id="credit">
+        Sentences from <a href="https://www.gutenberg.org/" target="_blank" rel="noopener">Project Gutenberg</a> books.
+        Autocomplete by the <a href="https://www.datamuse.com/api/" target="_blank" rel="noopener">Datamuse API</a>.
+    </div>
+
+    <div id="info-modal" class="modal">
+        <div class="modal-content">
+            <span class="close-btn" id="close-modal">&times;</span>
+            <h2>How to play Fwik</h2>
+            <p id="modal-text"></p>
+            <button id="lets-play-btn" class="icon-btn" type="button">Let's play!</button>
+        </div>
+    </div>
+
+    <script>
+      let GAME_DATA = '';
+      // The wrapper script (fe/wrapper.py) replaces the line above with one
+      // data/XXXX.json file, base64-encoded, the same way Cadgy's puzzle is injected.
+      if (typeof GAME_DATA === 'string' && GAME_DATA) {
+          try {
+              const bytes = Uint8Array.from(atob(GAME_DATA), c => c.charCodeAt(0));
+              GAME_DATA = JSON.parse(new TextDecoder().decode(bytes));
+          } catch (e) {
+              console.error('Could not decode GAME_DATA', e);
+              GAME_DATA = null;
+          }
+      } else if (typeof GAME_DATA === 'string') {
+          GAME_DATA = null;
+      }
+    </script>
+
+    <script>
+    (function () {
+        'use strict';
+
+        const $ = id => document.getElementById(id);
+        const messageEl = $('message');
+
+        function el(tag, cls, text) {
+            const node = document.createElement(tag);
+            if (cls) node.className = cls;
+            if (text !== undefined) node.textContent = text;
+            return node;
+        }
+
+        function setMessage(text, kind) {
+            messageEl.textContent = text;
+            messageEl.className = 'message' + (kind ? ' ' + kind : '');
+        }
+
+        if (!GAME_DATA || !/^[A-Z]{4}$/.test(GAME_DATA.letters || '')) {
+            $('guess-form').style.display = 'none';
+            setMessage('No puzzle was injected into this page. Serve it with: python3 fe/wrapper.py --serve', 'error');
+            return;
+        }
+
+        const LETTERS = GAME_DATA.letters.split('');
+        const BOOKS = new Map(GAME_DATA.books.map(b => [b.id, b]));
+        const PHRASES = new Map(GAME_DATA.phrases.map(p => [p.phrase, p]));
+        const STORAGE_KEY = 'fwik:' + GAME_DATA.letters;
+        const fmt = n => n.toLocaleString('en-US');
+        const plural = (n, word) => fmt(n) + ' ' + word + (n === 1 ? '' : 's');
+
+        let state = { found: [], revealed: false };
+        try {
+            const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null');
+            if (saved && Array.isArray(saved.found)) {
+                state.found = saved.found.filter(p => PHRASES.has(p));
+                state.revealed = !!saved.revealed;
+            }
+        } catch (e) { /* no saved game */ }
+        const foundSet = new Set(state.found);
+
+        function save() {
+            try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* private mode */ }
+        }
+
+        // ------------------------------------------------------------------
+        // Text rules.  These mirror tokenize() in etl/aggregate_fourgrams.py.
+        // ------------------------------------------------------------------
+        const TOKEN_RE = /\p{L}+(?:'\p{L}+)*|\p{Nd}+/gu;
+        const APOSTROPHES = /[\u2019\u2018\u02bc\u2032`]/g;
+
+        function foldToken(tok) {
+            tok = tok.toLowerCase();
+            if (/^[\x00-\x7f]*$/.test(tok)) return tok;
+            const t = tok.normalize('NFKD').replace(/\p{M}/gu, '').replace(/\u00e6/g, 'ae').replace(/\u0153/g, 'oe');
+            return /^[a-z]+(?:'[a-z]+)*$/.test(t) ? t : '0';
+        }
+
+        // What the player types after the fixed first letter.
+        function cleanTyped(raw) {
+            return raw.normalize('NFKD').replace(/\p{M}/gu, '').replace(APOSTROPHES, "'")
+                .toLowerCase().replace(/[^a-z']/g, '');
+        }
+
+        // Finds a phrase in a sentence; returns the sentence as shown and the span to highlight.
+        function locate(sentence, phrase) {
+            const shown = sentence.normalize('NFC');
+            const scan = shown.replace(APOSTROPHES, "'");
+            const words = phrase.split(' ');
+            const toks = [];
+            for (const m of scan.matchAll(TOKEN_RE)) {
+                toks.push({ w: foldToken(m[0]), start: m.index, end: m.index + m[0].length });
+            }
+            for (let i = 0; i + words.length <= toks.length; i++) {
+                let ok = true;
+                for (let j = 0; j < words.length; j++) {
+                    if (toks[i + j].w !== words[j]) { ok = false; break; }
+                }
+                if (ok) return { shown, start: toks[i].start, end: toks[i + words.length - 1].end };
+            }
+            return { shown, start: -1, end: -1 };
+        }
+
+        // ------------------------------------------------------------------
+        // Ledger
+        // ------------------------------------------------------------------
+        const MAX_SHOWN = 460;   // very long sentences are trimmed around the phrase
+        const MAX_MORE_BOOKS = 40;
+
+        function exampleNode(sentence, phrase) {
+            const node = el('div', 'seq-example');
+            let { shown, start, end } = locate(sentence, phrase);
+            let from = 0, to = shown.length;
+            if (shown.length > MAX_SHOWN) {
+                if (start < 0) {
+                    to = MAX_SHOWN;
+                } else {
+                    const pad = Math.floor((MAX_SHOWN - (end - start)) / 2);
+                    from = Math.max(0, start - pad);
+                    to = Math.min(shown.length, end + pad);
+                    if (from > 0) { const sp = shown.indexOf(' ', from); if (sp > 0 && sp < start) from = sp + 1; }
+                    if (to < shown.length) { const sp = shown.lastIndexOf(' ', to); if (sp > end) to = sp; }
+                }
+            }
+            const lead = from > 0 ? '\u2026' : '';
+            const tail = to < shown.length ? '\u2026' : '';
+            if (start < 0) {
+                node.textContent = lead + shown.slice(from, to) + tail;
+            } else {
+                node.append(lead + shown.slice(from, start));
+                node.append(el('mark', '', shown.slice(start, end)));
+                node.append(shown.slice(end, to) + tail);
+            }
+            return node;
+        }
+
+        function sourceNode(ref) {
+            const book = BOOKS.get(ref.id) || { title: 'Project Gutenberg ebook #' + ref.id, author: '' };
+            const node = el('div', 'seq-source');
+            node.append('\u2014 ');
+            const link = el('a', '', book.title);
+            link.href = 'https://www.gutenberg.org/ebooks/' + ref.id;
+            link.target = '_blank';
+            link.rel = 'noopener';
+            node.append(link);
+            if (book.author) node.append(', ' + book.author);
+            if (ref.count > 1) node.append(' (' + ref.count + '\u00d7 in this book)');
+            return node;
+        }
+
+        function phraseNode(words) {
+            const node = el('span', 'seq-phrase');
+            words.forEach((w, i) => {
+                if (i) node.append(' ');
+                node.append(el('b', '', w[0].toUpperCase()));
+                node.append(w.slice(1));
+            });
+            return node;
+        }
+
+        function ledgerItem(entry, fresh) {
+            const item = el('div', 'found-item' + (fresh ? ' fresh' : ''));
+            const head = el('div', 'seq-head');
+            head.append(phraseNode(entry.phrase.split(' ')));
+            const count = el('span', 'seq-count');
+            count.append(el('strong', '', '+' + fmt(entry.count)));
+            count.append(' \u00b7 ' + plural(entry.n_books, 'book'));
+            head.append(count);
+            item.append(head);
+
+            const first = entry.books[0];
+            if (first) {
+                item.append(exampleNode(first.example, entry.phrase));
+                item.append(sourceNode(first));
+            }
+            if (entry.n_books > 1) {
+                const more = el('details', 'seq-more');
+                more.append(el('summary', '', plural(entry.n_books - 1, 'more book')));
+                let filled = false;
+                more.addEventListener('toggle', () => {
+                    if (filled || !more.open) return;
+                    filled = true;
+                    const rest = entry.books.slice(1, 1 + MAX_MORE_BOOKS);
+                    for (const ref of rest) {
+                        more.append(exampleNode(ref.example, entry.phrase));
+                        more.append(sourceNode(ref));
+                    }
+                    const unlisted = entry.n_books - 1 - rest.length;
+                    if (unlisted > 0) more.append(el('div', 'found-empty', 'and ' + plural(unlisted, 'more book')));
+                });
+                item.append(more);
+            }
+            return item;
+        }
+
+        function score() {
+            let total = 0;
+            for (const p of state.found) total += PHRASES.get(p).count;
+            return total;
+        }
+
+        function renderStats() {
+            const s = score();
+            $('score').textContent = fmt(s);
+            $('found-count').textContent = fmt(state.found.length);
+            $('total-count').textContent = fmt(GAME_DATA.n_phrases);
+            const pct = GAME_DATA.count ? 100 * s / GAME_DATA.count : 0;
+            $('progress-bar').style.width = Math.min(100, pct) + '%';
+            $('progress-label').textContent = fmt(s) + ' of ' + fmt(GAME_DATA.count) + ' appearances found';
+        }
+
+        function renderLedger() {
+            const list = $('found-list');
+            list.textContent = '';
+            if (!state.found.length) {
+                list.append(el('div', 'found-empty', 'Sequences you find will be listed here, with a sentence from a book.'));
+            }
+            for (let i = state.found.length - 1; i >= 0; i--) {
+                list.append(ledgerItem(PHRASES.get(state.found[i]), false));
+            }
+        }
+
+        function renderMissed() {
+            const missed = GAME_DATA.phrases.filter(p => !foundSet.has(p.phrase)).slice(0, 25);
+            const list = $('missed-list');
+            list.textContent = '';
+            for (const entry of missed) list.append(ledgerItem(entry, false));
+            if (!missed.length) list.append(el('div', 'found-empty', 'You found every one of them.'));
+            $('missed-section').hidden = false;
+        }
+
+        // ------------------------------------------------------------------
+        // The four inputs
+        // ------------------------------------------------------------------
+        const form = $('guess-form');
+        const enterBtn = $('enter-btn');
+        const cells = LETTERS.map((letter, i) => {
+            const cell = el('div', 'word-cell');
+            const tile = el('label', 'tile', letter);
+            const input = el('input');
+            input.type = 'text';
+            input.id = 'word-' + i;
+            tile.htmlFor = input.id;
+            input.setAttribute('aria-label', 'Word ' + (i + 1) + ', starting with ' + letter);
+            input.setAttribute('autocapitalize', 'off');
+            input.setAttribute('autocomplete', 'off');
+            input.setAttribute('autocorrect', 'off');
+            input.setAttribute('enterkeyhint', i < 3 ? 'next' : 'go');
+            input.spellcheck = false;
+            input.maxLength = 30;
+            const list = el('ul', 'suggestions');
+            cell.append(tile, input, list);
+            form.insertBefore(cell, enterBtn);
+            return { letter: letter.toLowerCase(), input, list, cell, tile, items: [], active: -1, prev: '', absorbed: false };
+        });
+
+        function focusCell(i, atEnd) {
+            const input = cells[Math.max(0, Math.min(3, i))].input;
+            input.focus();
+            const pos = atEnd === false ? 0 : input.value.length;
+            try { input.setSelectionRange(pos, pos); } catch (e) { /* not focusable yet */ }
+        }
+
+        function clearAll() {
+            for (const c of cells) { c.input.value = ''; c.prev = ''; c.absorbed = false; closeSuggestions(c); }
+        }
+
+        // ---- Autocomplete (Datamuse /sug) ----
+        const sugCache = new Map();
+        let sugTimer = null;
+        let sugSeq = 0;
+
+        function closeSuggestions(c) {
+            c.items = [];
+            c.active = -1;
+            c.list.classList.remove('open');
+            c.list.textContent = '';
+        }
+
+        function showSuggestions(c, key, items) {
+            closeSuggestions(c);
+            if (document.activeElement !== c.input || c.letter + c.input.value !== key) return;
+            c.items = items.map(it => it.word);
+            for (const it of items) {
+                const li = el('li');
+                li.append(el('b', '', it.word.slice(0, it.bold)));
+                li.append(it.word.slice(it.bold));
+                // Keep focus in the input so the tap is not lost to a blur.
+                li.addEventListener('pointerdown', e => e.preventDefault());
+                li.addEventListener('click', () => acceptSuggestion(c, it.word));
+                c.list.append(li);
+            }
+            if (items.length) c.list.classList.add('open');
+        }
+
+        function setActive(c, idx) {
+            c.active = idx;
+            [...c.list.children].forEach((li, i) => li.classList.toggle('active', i === idx));
+        }
+
+        function acceptSuggestion(c, word) {
+            c.input.value = c.prev = word.slice(1);
+            closeSuggestions(c);
+            const i = cells.indexOf(c);
+            if (i < 3) focusCell(i + 1); else focusCell(3);
+        }
+
+        function fetchSuggestions(prefix) {
+            if (sugCache.has(prefix)) return Promise.resolve(sugCache.get(prefix));
+            return fetch('https://api.datamuse.com/sug?max=12&s=' + encodeURIComponent(prefix))
+                .then(r => r.ok ? r.json() : [])
+                .then(rows => {
+                    const words = [];
+                    for (const row of rows) {
+                        const w = String(row.word || '').toLowerCase();
+                        if (w.startsWith(prefix) && /^[a-z]+(?:'[a-z]+)*$/.test(w) && !words.includes(w)) words.push(w);
+                    }
+                    sugCache.set(prefix, words);
+                    return words;
+                })
+                .catch(() => []); // autocomplete is optional
+        }
+
+        function requestSuggestions(c) {
+            clearTimeout(sugTimer);
+            const typed = c.input.value;
+            if (!typed) { closeSuggestions(c); return; }
+            const key = c.letter + typed;
+            // If the text starts with the box's own letter, the player has probably
+            // typed the whole word, so complete that reading first.
+            const prefixes = typed[0] === c.letter ? [typed, key] : [key];
+            const seq = ++sugSeq;
+            const run = () => Promise.all(prefixes.map(fetchSuggestions)).then(lists => {
+                if (seq !== sugSeq) return;
+                const items = [];
+                lists.forEach((words, k) => {
+                    for (const w of words) {
+                        if (w !== key && !items.some(it => it.word === w)) items.push({ word: w, bold: prefixes[k].length });
+                    }
+                });
+                showSuggestions(c, key, items.slice(0, 6));
+            });
+            if (prefixes.every(p => sugCache.has(p))) run(); else sugTimer = setTimeout(run, 110);
+        }
+
+        // ---- Typing ----
+        cells.forEach((c, i) => {
+            c.input.addEventListener('input', e => {
+                const raw = c.input.value;
+                const parts = raw.split(/\s+/);
+                const cleaned = cleanTyped(parts[0]);
+                if (cleaned !== raw) c.input.value = cleaned; // leave the caret alone otherwise
+                if (!cleaned && String(e.inputType || '').startsWith('delete')) c.absorbed = false;
+                // The tile already supplies the first letter.  Someone typing the
+                // whole word presses it again, so the first press of that letter in
+                // an empty box is swallowed; a second press is kept ("e", "e", "l").
+                if (c.prev === '' && cleaned === c.letter && !c.absorbed && parts.length === 1 &&
+                        e.inputType === 'insertText' && !e.isComposing) {
+                    c.input.value = '';
+                    c.absorbed = true;
+                    c.tile.classList.remove('pulse');
+                    void c.tile.offsetWidth;
+                    c.tile.classList.add('pulse');
+                    closeSuggestions(c);
+                    return;
+                }
+                c.prev = cleaned;
+                if (parts.length > 1) {
+                    // A space (some phone keyboards send it only as text) moves on.
+                    closeSuggestions(c);
+                    if (i < 3) {
+                        const rest = cleanTyped(parts.slice(1).join(''));
+                        if (rest) cells[i + 1].input.value = cells[i + 1].prev = rest;
+                        focusCell(i + 1);
+                        if (rest) requestSuggestions(cells[i + 1]);
+                    }
+                    return;
+                }
+                requestSuggestions(c);
+            });
+
+            c.input.addEventListener('paste', e => {
+                const text = (e.clipboardData || window.clipboardData).getData('text') || '';
+                const words = text.trim().split(/\s+/).map(cleanTyped).filter(Boolean);
+                if (words.length < 2) return; // a single word pastes normally
+                e.preventDefault();
+                // Pasted words are whole words: drop each one's first letter.
+                words.slice(0, 4 - i).forEach((w, k) => {
+                    const target = cells[i + k];
+                    target.input.value = target.prev = w[0] === target.letter ? w.slice(1) : w;
+                });
+                focusCell(Math.min(3, i + words.length - 1));
+            });
+
+            c.input.addEventListener('keydown', e => {
+                const open = c.items.length > 0;
+                const input = c.input;
+                if (e.key === 'ArrowDown' && open) {
+                    e.preventDefault();
+                    setActive(c, (c.active + 1) % c.items.length);
+                } else if (e.key === 'ArrowUp' && open) {
+                    e.preventDefault();
+                    setActive(c, c.active <= 0 ? c.items.length - 1 : c.active - 1);
+                } else if (e.key === 'Enter' && open && c.active >= 0) {
+                    e.preventDefault();
+                    acceptSuggestion(c, c.items[c.active]);
+                } else if (e.key === 'Tab' && !e.shiftKey && open && c.active >= 0) {
+                    e.preventDefault();
+                    acceptSuggestion(c, c.items[c.active]);
+                } else if (e.key === ' ' || e.code === 'Space') {
+                    e.preventDefault();
+                    if (open && c.active >= 0) acceptSuggestion(c, c.items[c.active]);
+                    else if (i < 3) { closeSuggestions(c); focusCell(i + 1); }
+                } else if (e.key === 'Backspace' && !input.value && i > 0) {
+                    e.preventDefault();
+                    closeSuggestions(c);
+                    focusCell(i - 1);
+                } else if (e.key === 'ArrowLeft' && input.selectionStart === 0 && input.selectionEnd === 0 && i > 0) {
+                    e.preventDefault();
+                    focusCell(i - 1);
+                } else if (e.key === 'ArrowRight' && input.selectionStart === input.value.length && i < 3) {
+                    e.preventDefault();
+                    focusCell(i + 1, false);
+                } else if (e.key === 'Escape') {
+                    if (open) closeSuggestions(c);
+                    else { clearAll(); focusCell(0); }
+                }
+            });
+
+            c.input.addEventListener('focus', () => requestSuggestions(c));
+            c.input.addEventListener('blur', () => {
+                // Wait a moment in case the blur comes from choosing a suggestion.
+                setTimeout(() => { if (document.activeElement !== c.input) closeSuggestions(c); }, 150);
+            });
+        });
+
+        // ------------------------------------------------------------------
+        // Guessing
+        // ------------------------------------------------------------------
+        // Looks a guess up, forgiving a retyped first letter ("I" + "it" for "It")
+        // and a swallowed one that was meant ("E" + "el" for "Eel").
+        function lookup(words) {
+            const options = words.map((w, i) => {
+                const alts = [w];
+                if (w.length >= 2 && w[1] === w[0]) alts.push(w.slice(1));
+                if (cells[i].absorbed) alts.push(w[0] + w);
+                return alts;
+            });
+            const tryFrom = (i, chosen) => {
+                if (i === options.length) return PHRASES.get(chosen.join(' ')) || null;
+                for (const w of options[i]) {
+                    const hit = tryFrom(i + 1, chosen.concat(w));
+                    if (hit) return hit;
+                }
+                return null;
+            };
+            return tryFrom(0, []);
+        }
+
+        function showTitle(words) {
+            return words.map(w => w[0].toUpperCase() + w.slice(1)).join(' ');
+        }
+
+        function shake() {
+            form.classList.remove('shake');
+            void form.offsetWidth;
+            form.classList.add('shake');
+        }
+
+        function submitGuess() {
+            if (state.revealed) return;
+            cells.forEach(closeSuggestions);
+            if (cells.every(c => !c.input.value)) {
+                setMessage('Type four words that start with ' + LETTERS.join(', ') + '.', 'hint');
+                focusCell(0);
+                return;
+            }
+            const words = cells.map(c => c.letter + c.input.value);
+            const entry = lookup(words);
+            if (!entry) {
+                setMessage('No books found with \u201c' + showTitle(words) + '\u201d.', 'error');
+                shake();
+                return;
+            }
+            const shownAs = showTitle(entry.phrase.split(' '));
+            if (foundSet.has(entry.phrase)) {
+                setMessage('You already found \u201c' + shownAs + '\u201d.', 'hint');
+                clearAll();
+                focusCell(0);
+                return;
+            }
+            foundSet.add(entry.phrase);
+            state.found.push(entry.phrase);
+            save();
+
+            setMessage('\u201c' + shownAs + '\u201d matched ' + plural(entry.count, 'sequence') +
+                ' in ' + plural(entry.n_books, 'book') + '.', '');
+            const list = $('found-list');
+            if (state.found.length === 1) list.textContent = '';
+            list.prepend(ledgerItem(entry, true));
+            renderStats();
+            const anim = $('score-anim');
+            anim.textContent = '+' + fmt(entry.count);
+            anim.classList.remove('go');
+            void anim.offsetWidth;
+            anim.classList.add('go');
+            clearAll();
+            focusCell(0);
+        }
+
+        form.addEventListener('submit', e => { e.preventDefault(); submitGuess(); });
+
+        // ------------------------------------------------------------------
+        // Reveal, new letters, how to play
+        // ------------------------------------------------------------------
+        function lockGame() {
+            for (const c of cells) c.input.disabled = true;
+            enterBtn.disabled = true;
+            $('reveal-btn').disabled = true;
+            $('reveal-btn').textContent = 'Revealed';
+        }
+
+        let revealArmed = null;
+        $('reveal-btn').addEventListener('click', () => {
+            const btn = $('reveal-btn');
+            if (!revealArmed) {
+                btn.textContent = 'Really reveal?';
+                revealArmed = setTimeout(() => { revealArmed = null; btn.textContent = 'Reveal'; }, 3000);
+                return;
+            }
+            clearTimeout(revealArmed);
+            revealArmed = null;
+            state.revealed = true;
+            save();
+            lockGame();
+            renderMissed();
+            setMessage('Final score: ' + fmt(score()) + ', from ' + plural(state.found.length, 'sequence') + '.', '');
+            $('missed-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+
+        if (GAME_DATA.can_shuffle) {
+            $('new-btn').hidden = false;
+            $('new-btn').addEventListener('click', () => { location.search = '?random=' + Date.now(); });
+        }
+
+        const modal = $('info-modal');
+        $('modal-text').textContent =
+            'You get four letters. Type a four-word sequence whose words start with those letters, in order: ' +
+            'for I W T B, \u201cIt Was The Best\u201d. Each sequence scores a point for every time it appears ' +
+            'within a sentence in our library of Project Gutenberg books, so common turns of phrase score big. ' +
+            'Press space to move to the next word and Enter to submit. Find as many as you can!';
+        const closeModal = () => { modal.style.display = 'none'; if (!state.revealed) focusCell(0); };
+        $('info-btn').addEventListener('click', () => { modal.style.display = 'block'; });
+        $('close-modal').addEventListener('click', closeModal);
+        $('lets-play-btn').addEventListener('click', closeModal);
+        modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape' && modal.style.display === 'block') closeModal();
+        });
+
+        // ------------------------------------------------------------------
+        // Start
+        // ------------------------------------------------------------------
+        $('game-instance-name').textContent =
+            plural(GAME_DATA.n_phrases, 'sequence') + ' to find in ' + plural(GAME_DATA.n_books, 'book');
+        document.title = 'Fwik: ' + LETTERS.join(' ');
+        renderStats();
+        renderLedger();
+        if (state.revealed) {
+            lockGame();
+            renderMissed();
+            setMessage('Final score: ' + fmt(score()) + ', from ' + plural(state.found.length, 'sequence') + '.', '');
+        } else {
+            setMessage('Type four words that start with ' + LETTERS.join(', ') + '.', 'hint');
+            let seenInfo = false;
+            try { seenInfo = !!localStorage.getItem('fwik:seen-info'); } catch (e) { /* ignore */ }
+            if (!seenInfo) {
+                modal.style.display = 'block';
+                try { localStorage.setItem('fwik:seen-info', '1'); } catch (e) { /* ignore */ }
+            } else {
+                focusCell(0);
+            }
+        }
+    })();
+    </script>
+</body>
+
+</html>
