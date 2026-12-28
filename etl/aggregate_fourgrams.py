@@ -948,7 +948,7 @@ def print_estimate(args, estimates, sampled, n_groups, tmp):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("-i", "--input", default=os.path.join(HERE, "gutenberg_sentences.out"),
+    ap.add_argument("-i", "--input", default=os.path.join(HERE, "gutenberg_sentences.gz"),
                     help="JSON-lines sentences, plain or gzipped; '-' reads stdin")
     ap.add_argument("-o", "--out-dir", default=os.path.join(HERE, "..", "data"))
     ap.add_argument("--metadata", default=os.path.join(HERE, "gutenberg-metadata.json"))
