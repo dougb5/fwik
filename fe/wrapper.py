@@ -11,7 +11,9 @@ replaces the "let GAME_DATA = ..." line of the page, base64-encoded.
 
 The day's puzzle is a random pick, seeded by the date so that everyone gets the
 same letters that day, from the combinations in data/_index.tsv that have at
-least --min-phrases different sequences and --min-books books.
+least --min-phrases different sequences and --min-books books.  The index
+lists only combinations small enough to inject: the aggregator writes no file
+for one with more than its --max-expansions sequences (see data/_skipped.tsv).
 """
 
 import argparse
@@ -47,7 +49,7 @@ def pick_letters(args, letters=None, fresh=False):
         if not re.fullmatch(r"[A-Z]{4}", letters):
             raise ValueError("letters must be four letters A-Z")
         if not os.path.exists(os.path.join(args.data_dir, letters + ".json")):
-            raise ValueError("no data for " + letters)
+            raise ValueError("no data for %s: the books have no such sequences, or too many to fit in a page" % letters)
         return letters
     pool = eligible_letters(args.data_dir, args.min_phrases, args.min_books)
     if not pool:
@@ -106,9 +108,9 @@ def main():
     ap.add_argument("--letters", help="use this combination instead of picking one")
     ap.add_argument("--random", action="store_true", help="pick at random instead of by date")
     ap.add_argument("--date", help="pick the puzzle for this date (YYYY-MM-DD) instead of today")
-    ap.add_argument("--min-phrases", type=int, default=200,
+    ap.add_argument("--min-phrases", type=int, default=30,
                     help="only pick combinations with at least this many sequences")
-    ap.add_argument("--min-books", type=int, default=20,
+    ap.add_argument("--min-books", type=int, default=10,
                     help="only pick combinations seen in at least this many books")
     ap.add_argument("--serve", type=int, metavar="PORT", nargs="?", const=8765,
                     help="serve the page locally instead of printing it")
