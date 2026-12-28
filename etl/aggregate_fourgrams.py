@@ -14,13 +14,20 @@ file, data/IWTB.json, holding:
            default only the most popular book is listed for each sequence;
            --max-books-per-phrase 0 lists them all
 
-plus data/_index.tsv (letters, count, n_phrases, n_books) so that a wrapper
-script can pick a puzzle without listing the directory.
+plus data/_index.tsv, one line per file, so that a wrapper script can pick a
+puzzle without opening any of them:
+
+  letters, count, n_phrases, n_books
+  top_fraction, top_books, top_phrase: the most popular sequence (the one
+           found in the most books; ties go to the one seen more often), the
+           number of books it is in, and that number as a fraction of n_books.
+           A high fraction marks a combination with one answer most people
+           would think of, such as WDYK and "what do you know".
 
 A file is always complete: it holds every sequence the corpus has for its
 initials.  A combination with more than --max-expansions different sequences
 (default 100) would be too large to inject into a page, so it gets no file at
-all and is listed in data/_skipped.tsv instead (same columns as the index).
+all and is listed in data/_skipped.tsv instead (the index's first four columns).
 
 Crosswalk: a sentence's "title" is "<Title>.<gutenberg id>.html"; that id keys
 gutenberg-metadata.json and matches /ebooks/<id> in top1000.json.
@@ -65,6 +72,7 @@ Usage:
   pigz -dc all_sentences.gz | python3 aggregate_fourgrams.py -i -
   python3 aggregate_fourgrams.py --reduce-only --estimate       # what would it take?
   python3 aggregate_fourgrams.py --reduce-only --max-expansions 500
+  python3 aggregate_fourgrams.py --reindex -o ../data           # rewrite _index.tsv only
 """
 
 import argparse
@@ -636,6 +644,14 @@ def plan_path(group, kind):
     return os.path.join(_G["cfg"]["tmp_dir"], "plan", name % group)
 
 
+INDEX_COLUMNS = ("letters", "count", "n_phrases", "n_books", "top_fraction", "top_books", "top_phrase")
+
+
+def index_row(letters, count, n_phrases, n_books, top_books, top_phrase):
+    return "%s\t%d\t%d\t%d\t%.4f\t%d\t%s\n" % (
+        letters, count, n_phrases, n_books, top_books / n_books, top_books, top_phrase)
+
+
 def index_path(group):
     """A group's rows for _index.tsv; written last, it marks the group as written."""
     return os.path.join(_G["cfg"]["tmp_dir"], "index", "g-%06d.tsv" % group)
@@ -727,11 +743,97 @@ def write_group(task):
                 b["example"] = texts.get(b["example"], "")
         with open(os.path.join(out_dir, doc["letters"] + ".json"), "w", encoding="utf-8") as f:
             json.dump(doc, f, ensure_ascii=False, separators=(",", ":"))
-        rows.append("%s\t%d\t%d\t%d\n" % (doc["letters"], doc["count"], doc["n_phrases"], doc["n_books"]))
+        top = max(doc["phrases"], key=lambda p: (p["n_books"], p["count"]))
+        rows.append(index_row(doc["letters"], doc["count"], doc["n_phrases"], doc["n_books"],
+                              top["n_books"], top["phrase"]))
     write_atomically(index_path(group), "".join(rows))
     for fn in example_files:
         os.remove(fn)
     return len(rows)
+
+
+# ---------------------------------------------------------------------------
+# Rebuilding the index from the combination files
+# ---------------------------------------------------------------------------
+
+# The files are written above with a fixed key order and no spaces, so these
+# read them several times faster than a JSON parser would.  A quote inside an
+# example sentence is escaped, so it cannot be mistaken for a key.
+FILE_HEAD = re.compile(rb'\{"letters":"([A-Z]{4})","count":(\d+),"n_phrases":(\d+),"n_books":(\d+),')
+FILE_PHRASE = re.compile(rb'"phrase":"([^"\\]*)","count":(\d+),"n_books":(\d+)')
+
+
+def reindex_file(path):
+    """Returns (bytes read, index row) for one combination file, or
+    (bytes read, None, problem) if it is missing or not as expected."""
+    size = 0
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        size = len(data)
+        head = FILE_HEAD.match(data)
+        if not head:
+            raise ValueError("not a combination file")
+        top = (0, 0, b"")
+        for m in FILE_PHRASE.finditer(data, head.end()):
+            cand = (int(m.group(3)), int(m.group(2)))
+            if cand > top[:2]:
+                top = cand + (m.group(1),)
+        if not top[0]:
+            raise ValueError("no sequences in it")
+        return size, index_row(head.group(1).decode(), int(head.group(2)), int(head.group(3)),
+                               int(head.group(4)), top[0], top[2].decode("utf-8"))
+    except (OSError, ValueError) as e:
+        return size, None, "%s: %s: %s" % (os.path.basename(path), type(e).__name__, e)
+
+
+def write_index(out_dir, name, columns, lines):
+    """Writes an index file from its rows, most frequent combination first."""
+    rows = [line.rstrip("\n").split("\t") for line in lines]
+    rows.sort(key=lambda r: (-int(r[1]), r[0]))
+    write_atomically(os.path.join(out_dir, name),
+                     "\t".join(columns) + "\n" + "".join("\t".join(r) + "\n" for r in rows))
+    return rows
+
+
+def reindex(out_dir, workers):
+    """Rewrites _index.tsv by reading the combination files it lists (or,
+    without one, every combination file in the directory)."""
+    index = os.path.join(out_dir, "_index.tsv")
+    if os.path.exists(index):
+        with open(index, encoding="utf-8") as f:
+            next(f, None)
+            names = [line.split("\t", 1)[0] + ".json" for line in f if line.strip()]
+    else:
+        names = sorted(fn for fn in os.listdir(out_dir) if re.fullmatch(r"[A-Z]{4}\.json", fn))
+    if not names:
+        sys.exit("No combination files in " + out_dir)
+    log("reindex: reading %d combination files in %s" % (len(names), out_dir))
+    lines, problems = [], []
+    read, started = 0, time.time()
+    last = started
+    with mp.Pool(workers) as pool:
+        paths = (os.path.join(out_dir, fn) for fn in names)
+        for i, result in enumerate(pool.imap_unordered(reindex_file, paths, chunksize=64), 1):
+            read += result[0]
+            if result[1] is None:
+                problems.append(result[2])
+            else:
+                lines.append(result[1])
+            now = time.time()
+            if now - last >= 5 or i == len(names):
+                last = now
+                left = (now - started) / i * (len(names) - i)
+                log("reindex: %d of %d files (%.0f%%), %s read, %s"
+                    % (i, len(names), 100.0 * i / len(names), human(read),
+                       "done in %.0fs" % (now - started) if i == len(names)
+                       else "about %s left" % ("%.0f min" % (left / 60) if left >= 90 else "%.0fs" % left)))
+    if problems:
+        for problem in problems[:10]:
+            log("  " + problem)
+        sys.exit("%d files could not be read, so _index.tsv is left as it was." % len(problems))
+    write_index(out_dir, "_index.tsv", INDEX_COLUMNS, lines)
+    log("reindex: wrote %s with %d combinations" % (index, len(lines)))
 
 
 # ---------------------------------------------------------------------------
@@ -982,6 +1084,9 @@ def main():
     ap.add_argument("--estimate", action="store_true",
                     help="with --reduce-only: print what the rest of the run would take in disk space "
                          "for a range of --max-expansions values, then stop")
+    ap.add_argument("--reindex", action="store_true",
+                    help="only rewrite _index.tsv, by reading the combination files already in --out-dir; "
+                         "needs no working files and reads no input")
     ap.add_argument("--estimate-groups", type=int, default=12,
                     help="how many shard groups --estimate reads (more is slower and more exact)")
     ap.add_argument("--fresh", action="store_true",
@@ -992,6 +1097,10 @@ def main():
 
     args.out_dir = os.path.abspath(args.out_dir)
     args.tmp_dir = os.path.abspath(args.tmp_dir)
+    if args.reindex:
+        if not os.path.isdir(args.out_dir):
+            sys.exit("No such directory: " + args.out_dir)
+        return reindex(args.out_dir, args.workers)
     os.makedirs(args.out_dir, exist_ok=True)
     tmp = {name: os.path.join(args.tmp_dir, name)
            for name in ("shards", "store", "plan", "want", "examples", "index")}
@@ -1184,22 +1293,24 @@ def main():
                      % phase)
         raise
 
-    def gather(path_of, name):
-        rows = []
+    def gather(path_of):
+        lines = []
         for g in range(len(groups)):
             with open(path_of(g), encoding="utf-8") as f:
-                for line in f:
-                    letters, count, n_phrases, n_books = line.rstrip("\n").split("\t")
-                    rows.append((letters, int(count), int(n_phrases), int(n_books)))
-        rows.sort(key=lambda r: (-r[1], r[0]))
-        with open(os.path.join(args.out_dir, name), "w", encoding="utf-8") as f:
-            f.write("letters\tcount\tn_phrases\tn_books\n")
-            for row in rows:
-                f.write("%s\t%d\t%d\t%d\n" % row)
-        return rows
+                lines.extend(f)
+        return lines
 
-    index = gather(index_path, "_index.tsv")
-    skipped = gather(lambda g: plan_path(g, "skipped"), "_skipped.tsv")
+    index_lines = gather(index_path)
+    stale = any(line.count("\t") < len(INDEX_COLUMNS) - 1 for line in index_lines)
+    if stale:  # groups written by an earlier version of this script
+        index_lines = ["\t".join(line.rstrip("\n").split("\t")[:4]) + "\n" for line in index_lines]
+    index = [(r[0], int(r[1]), int(r[2]), int(r[3])) for r in
+             write_index(args.out_dir, "_index.tsv", INDEX_COLUMNS[:4] if stale else INDEX_COLUMNS, index_lines)]
+    skipped = [(r[0], int(r[1]), int(r[2]), int(r[3])) for r in
+               write_index(args.out_dir, "_skipped.tsv", INDEX_COLUMNS[:4], gather(lambda g: plan_path(g, "skipped")))]
+    if stale:
+        log("NOTE: some files were written before the index had its top_fraction columns; "
+            "run again with --reindex to add them")
     if skipped:
         log("skipped %d combinations with more than %d sequences (%d sequences in all); see _skipped.tsv"
             % (len(skipped), args.max_expansions, sum(r[2] for r in skipped)))

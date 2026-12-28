@@ -36,7 +36,7 @@ def eligible_letters(data_dir, min_phrases, min_books):
     with open(os.path.join(data_dir, "_index.tsv"), encoding="utf-8") as f:
         next(f)  # header
         for line in f:
-            letters, _count, n_phrases, n_books = line.rstrip("\n").split("\t")
+            letters, _count, n_phrases, n_books = line.rstrip("\n").split("\t")[:4]  # more columns follow
             if int(n_phrases) >= min_phrases and int(n_books) >= min_books:
                 out.append(letters)
     out.sort()  # so that a seed always means the same pick
